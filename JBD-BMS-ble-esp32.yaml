@@ -1,0 +1,411 @@
+substitutions:
+  name: jbd-bms-ble
+  device_description: "Monitor and control a Xiaoxiang Battery Management System (JBD-BMS) via BLE"
+  external_components_source: github://syssi/esphome-jbd-bms@main
+  target_espnow_mac_1: "00:00:00:00:00:00" # MAC (WiFi STA) del'ESP32 ricevente:
+  ble_mac_address: "00:00:00:00:00:00"  #MAC del RENOGY
+
+esphome:
+  name: ${name}
+  friendly_name: ${name}
+  comment: ${device_description}
+  project:
+    name: "syssi.esphome-jbd-bms"
+    version: 2.6.0
+
+esp32:
+  framework:
+    type: esp-idf
+  variant: ESP32
+external_components:
+  - source: ${external_components_source}
+    refresh: 0s
+
+packages:
+  # Individual time estimation packages from remote repository
+  remaining_charging_time:
+    url: https://github.com/syssi/esphome-jbd-bms
+    files:
+      - path: packages/remaining_charging_time.yaml
+        vars:
+          sensor_id: bms0_remaining_charging_time
+          sensor_name: "remaining charging time"
+          current_sensor_id: bms0_average_current
+          capacity_remaining_id: bms0_capacity_remaining
+          nominal_capacity_id: bms0_nominal_capacity
+  remaining_discharging_time:
+    url: https://github.com/syssi/esphome-jbd-bms
+    files:
+      - path: packages/remaining_discharging_time.yaml
+        vars:
+          sensor_id: bms0_remaining_discharging_time
+          sensor_name: "remaining discharging time"
+          current_sensor_id: bms0_average_current
+          capacity_remaining_id: bms0_capacity_remaining
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+
+ota:
+  platform: esphome
+  on_begin:
+    then:
+      - switch.turn_off: ble_client_switch0
+      - logger.log: "BLE connection suspended for OTA update"
+
+logger:
+  level: DEBUG
+
+# api:
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+
+espnow:
+  id: JBD_BMS_ESP
+  auto_add_peer: true
+  peers:
+    - ${target_espnow_mac_1}
+  on_receive:
+    - address: ${target_espnow_mac_1}
+      then:
+        # Comandi dal display [50, codice]: 1 clear alarm, 2 bilanciamento, 3 charging on/off, 4 discharging on/off
+        - lambda: |-
+            if (size != 2 || data[0] != 50) return;
+            switch (data[1]) {
+              case 1:
+                ESP_LOGI("espnow_cmd", "Comando reset errori ricevuto");
+                id(bms0_clear_alarm).press();
+                break;
+              case 2:
+                ESP_LOGI("espnow_cmd", "Comando bilanciamento ricevuto");
+                id(bms0_balance).press();
+                break;
+              case 3:
+                ESP_LOGI("espnow_cmd", "Comando charging on/off ricevuto");
+                id(bms0_charging_switch).toggle();
+                break;
+              case 4:
+                ESP_LOGI("espnow_cmd", "Comando discharging on/off ricevuto");
+                id(bms0_discharging_switch).toggle();
+                break;
+              default:
+                break;
+            }
+        # Dopo un comando rimanda subito lo stato (il display non aspetta i 5 s dell'intervallo)
+        - if:
+            condition:
+              lambda: 'return size == 2 && data[0] == 50;'
+            then:
+              - delay: 1500ms
+              - script.execute: espnow_send_status
+script:
+  # Invia al display i pacchetti 40 (misure), 41 (stato + errori) e 42 (MOSFET + tempi residui)
+  - id: espnow_send_status
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |
+              return id(bms0_soc).has_state() && id(bms0_total_volt).has_state();
+          then:
+            - script.execute:
+                id: espnow_send_queue
+                payload: !lambda |
+                  std::vector<uint8_t> p;
+                  p.push_back(40);                       // ID pacchetto BMS
+                  auto put = [&](float v, float k) {
+                    if (std::isnan(v)) v = 0;
+                    int16_t x = (int16_t) lroundf(v * k);
+                    p.push_back(x & 0xFF);
+                    p.push_back((x >> 8) & 0xFF);
+                  };
+                  put(id(bms0_total_volt).state, 100);        // V x100
+                  put(id(bms0_current).state, 100);        // A x100 (con segno)
+                  put(id(bms0_soc).state, 10);             // % x10
+                  put(id(bms0_battery_temp).state, 10);            // °C x10
+                  put(id(bms0_capacity_remaining).state, 100); // Ah x100
+                  put(id(bms0_power).state, 10);        // W x10
+                  put(id(bms0_charging_power).state, 10);       // W x10
+                  put(id(bms0_discharging_power).state, 10);    // W x10
+                  return p;
+            - script.execute:
+                id: espnow_send_queue
+                payload: !lambda |-
+                  std::vector<uint8_t> p;
+                  p.push_back(41);
+                  uint8_t f = 0;
+                  if (id(bms0_heating).state)     f |= 0x04;
+                  if (id(bms0_balancing).state)   f |= 0x08;
+                  if (id(bms0_online).state)      f |= 0x10;
+                  float e = id(bms0_errors_bitmask).state;
+                  uint16_t err = std::isnan(e) ? 0 : (uint16_t) e;
+                  p.push_back(f);
+                  p.push_back(err & 0xFF);
+                  p.push_back((err >> 8) & 0xFF);
+                  return p;
+            - script.execute:
+                id: espnow_send_queue
+                payload: !lambda |-
+                  std::vector<uint8_t> p;
+                  p.push_back(42);                       // ID pacchetto MOSFET + tempi residui
+                  uint8_t f = 0;
+                  if (id(bms0_charging).state)    f |= 0x01;   // MOSFET carica
+                  if (id(bms0_discharging).state) f |= 0x02;   // MOSFET scarica
+                  p.push_back(f);
+                  auto put = [&](float h) {                    // ore x10; 0x7FFF = non disponibile
+                    int16_t x = std::isnan(h) ? (int16_t) 0x7FFF : (int16_t) lroundf(std::min(h, 3000.0f) * 10.0f);
+                    p.push_back(x & 0xFF);
+                    p.push_back((x >> 8) & 0xFF);
+                  };
+                  put(id(bms0_remaining_charging_time).state);
+                  put(id(bms0_remaining_discharging_time).state);
+                  return p;
+  - id: espnow_send_queue
+    mode: queued
+    max_runs: 40
+    parameters:
+      payload: std::vector<uint8_t>
+    then:
+      - espnow.send:
+          address: "${target_espnow_mac_1}"
+          data: !lambda "return payload;"
+      - delay: 20ms
+
+ble_client:
+  - id: client0
+    mac_address: ${ble_mac_address}
+
+jbd_bms_ble:
+  - id: bms0
+    ble_client_id: client0
+    # Some Liontron BMS models require an update interval of less than 8s
+    update_interval: 2s
+    auto_retrieve_hardware_version: false
+    # Default password of the JBD-SP04S034 V1.3 which requires authentication
+    # password: "123456"
+
+button:
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: bms0
+    retrieve_hardware_version:
+      name: "retrieve hardware version"
+    retrieve_error_counts:
+      name: "retrieve error counts"
+    force_soc_reset:
+      name: "force soc reset"
+    automatic_balancing:
+      name: "automatic balancing"
+      id: bms0_balance
+    clear_alarm:
+      name: "clear alarm"
+      id: bms0_clear_alarm
+
+binary_sensor:
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: bms0
+    balancing:
+      name: "balancing"
+      id: bms0_balancing
+    charging:
+      name: "charging"
+      id: bms0_charging
+    discharging:
+      name: "discharging"
+      id: bms0_discharging
+    heating:
+      name: "heating"
+      id: bms0_heating
+    online_status:
+      name: "online status"
+      id: bms0_online
+    cell_overvoltage_protection:
+      name: "cell overvoltage protection"
+    cell_undervoltage_protection:
+      name: "cell undervoltage protection"
+    pack_overvoltage_protection:
+      name: "pack overvoltage protection"
+    pack_undervoltage_protection:
+      name: "pack undervoltage protection"
+    charge_overtemperature_protection:
+      name: "charge overtemperature protection"
+    charge_undertemperature_protection:
+      name: "charge undertemperature protection"
+    discharge_overtemperature_protection:
+      name: "discharge overtemperature protection"
+    discharge_undertemperature_protection:
+      name: "discharge undertemperature protection"
+    charge_overcurrent_protection:
+      name: "charge overcurrent protection"
+    discharge_overcurrent_protection:
+      name: "discharge overcurrent protection"
+    short_circuit_protection:
+      name: "short circuit protection"
+    ic_frontend_error:
+      name: "ic frontend error"
+    mosfet_software_lock:
+      name: "mosfet software lock"
+
+sensor:
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: bms0
+    cell_count:
+      name: "battery strings"
+    current:
+      name: "current"
+      id: bms0_current
+    power:
+      name: "power"
+      id: bms0_power
+    charging_power:
+      name: "charging power"
+      id: bms0_charging_power
+    discharging_power:
+      name: "discharging power"
+      id: bms0_discharging_power
+    state_of_charge:
+      name: "state of charge"
+      id: bms0_soc
+    nominal_capacity:
+      name: "nominal capacity"
+      id: bms0_nominal_capacity
+    charging_cycles:
+      name: "charging cycles"
+      id: bms0_charging_cycles
+    capacity_remaining:
+      name: "capacity remaining"
+      id: bms0_capacity_remaining
+    battery_cycle_capacity:
+      name: "battery cycle capacity"
+      id: bms0_battery_cycle
+    total_voltage:
+      name: "total voltage"
+      id: bms0_total_volt
+    average_cell_voltage:
+      name: "average cell voltage"
+      id: bms0_avg_cell_volt
+    delta_cell_voltage:
+      name: "delta cell voltage"
+      id: bms0_delta_cell_volt
+    min_cell_voltage:
+      name: "min cell voltage"
+      id: bms0_min_cell_volt
+    max_cell_voltage:
+      name: "max cell voltage"
+      id: bms0_max_cell_volt
+    min_voltage_cell:
+      name: "min voltage cell"
+    max_voltage_cell:
+      name: "max voltage cell"
+    temperature_1:
+      name: "temperature 1"
+      id: bms0_battery_temp
+    cell_voltage_1:
+      name: "cell voltage 1"
+      id: bms0_cell_volt_1
+    cell_voltage_2:
+      name: "cell voltage 2"
+      id: bms0_cell_volt_2
+    cell_voltage_3:
+      name: "cell voltage 3"
+      id: bms0_cell_volt_3
+    cell_voltage_4:
+      name: "cell voltage 4"
+      id: bms0_cell_volt_4
+    operation_status_bitmask:
+      name: "operation status bitmask"
+    errors_bitmask:
+      name: "errors bitmask"
+      id: bms0_errors_bitmask
+    balancer_status_bitmask:
+      name: "balancer status bitmask"
+    software_version:
+      name: "software version"
+    short_circuit_error_count:
+      name: "short circuit error count"
+    charge_overcurrent_error_count:
+      name: "charge overcurrent error count"
+    discharge_overcurrent_error_count:
+      name: "discharge overcurrent error count"
+    cell_overvoltage_error_count:
+      name: "cell overvoltage error count"
+    cell_undervoltage_error_count:
+      name: "cell undervoltage error count"
+    charge_overtemperature_error_count:
+      name: "charge overtemperature error count"
+    charge_undertemperature_error_count:
+      name: "charge undertemperature error count"
+    discharge_overtemperature_error_count:
+      name: "discharge overtemperature error count"
+    discharge_undertemperature_error_count:
+      name: "discharge undertemperature error count"
+    battery_overvoltage_error_count:
+      name: "battery overvoltage error count"
+    battery_undervoltage_error_count:
+      name: "battery undervoltage error count"
+
+  # Average current sensor with exponential filtering
+  - platform: copy
+    source_id: bms0_current
+    name: "average current"
+    id: bms0_average_current
+    filters:
+      - exponential_moving_average:
+          alpha: 0.1
+          send_every: 1
+
+select:
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: bms0
+    read_eeprom_register:
+      name: "read eeprom register"
+      id: read_eeprom_register0
+      optionsmap:
+        0xAA: "Error Counts"
+
+switch:
+  - platform: ble_client
+    ble_client_id: client0
+    name: "enable bluetooth connection"
+    id: ble_client_switch0
+
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: bms0
+    charging:
+      name: "charging"
+      id: bms0_charging_switch
+    discharging:
+      name: "discharging"
+      id: bms0_discharging_switch
+
+text_sensor:
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: bms0
+    errors:
+      name: "errors"
+    operation_status:
+      name: "operation status"
+    device_model:
+      name: "device model"
+    balancing_cells:
+      name: "balancing cells"
+
+# Uncomment this section if you want to update the error count sensors periodically
+#
+# interval:
+#   - interval: 30min
+#     then:
+#       - select.set:
+#           id: read_eeprom_register0
+#           option: "Error Counts"
+
+interval:
+  - interval: 5s
+    then:
+      - script.execute: espnow_send_status
+
+web_server:
+  version: 3
